@@ -1,0 +1,462 @@
+{
+  "name": "spec-generator-errors",
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1200,
+        160
+      ],
+      "id": "8ce88a80-a6c7-48de-92b4-c500d37548d4"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Error workflow · Analizar el error: payload JSON (Stop and Error) o error genérico (timeout, nodo fallido).\nconst e = $input.first().json || {};\nconst exec = e.execution || {};\nconst message = String((exec.error && (exec.error.message || exec.error.description)) || '');\nlet payload = {};\ntry { const p = JSON.parse(message); if (p && typeof p === 'object') payload = p; } catch (err) {}\nlet kind = payload.kind;\nif (!kind) {\n  if (/timeout|timed out|time limit|cancel/i.test(message)) kind = 'timeout';\n  else if (/GitHub|Info del repo|Crear |SHA/i.test(String(exec.lastNodeExecuted || ''))) kind = 'publish_error';\n  else kind = 'error';\n}\nreturn [{ json: {\n  kind,\n  payload,\n  message: message.slice(0, 1000),\n  execution_id: String(exec.id || payload.execution_id || ''),\n  execution_url: exec.url || '',\n  last_node: exec.lastNodeExecuted || '',\n} }];\n"
+      },
+      "name": "Analizar error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -960,
+        160
+      ],
+      "id": "1a5fba20-9beb-4303-9e64-065f6766e5fd"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "spec_requests"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "execution_id",
+              "keyValue": "={{ $json.execution_id }}"
+            }
+          ]
+        },
+        "limit": 1
+      },
+      "name": "Buscar solicitud por ejecución",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -720,
+        160
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "ce10c2a4-3610-49d5-aebd-9b053c2ff569"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Error workflow · Consolidar datos de la solicitud (payload del error + registro en spec_requests).\nconst a = $('Analizar error').first().json;\nconst row = $('Buscar solicitud por ejecución').all().map(i => i.json).find(r => r && r.spec_id) || {};\nconst p = a.payload || {};\nconst spec_id = p.spec_id || row.spec_id || '';\nconst repo = p.repo || row.repo || '';\nconst branch = p.branch || row.branch || (spec_id ? `spec/${spec_id}` : '');\n// Borrar la rama si se sabe que quedó creada, o si no se sabe (timeout / error genérico después de aceptar la solicitud).\nconst delete_branch = !!(spec_id && repo && branch) &&\n  (p.branch_created === true || (p.branch_created === undefined && a.kind !== 'invalid_spec'));\nconst received_ts = Number(p.received_ts || row.created_ts || 0);\nconst now = Date.now();\nconst lines = [];\nlines.push(`:x: *Spec no publicado* (${a.kind})`);\nif (spec_id) lines.push(`*${p.title || row.title || ''}* · \\`${spec_id}\\``);\nif (p.author || row.author) lines.push(`Autor: ${p.author || row.author} (GitHub)`);\nif (repo) lines.push(`Repo: ${repo}`);\nif (Array.isArray(p.missing) && p.missing.length) lines.push(`Fallas tras ${p.attempts || 3} intentos:\\n` + p.missing.map(m => `• ${m}`).join('\\n'));\nif (p.detail) lines.push(`Detalle: ${p.detail}`);\nif (!p.kind && a.message) lines.push(`Error: ${a.message.slice(0, 400)} (nodo: ${a.last_node})`);\nif (delete_branch) lines.push(`Se intentó borrar la rama \\`${branch}\\`.`);\nif (p.draft) lines.push('Último borrador:\\n```' + String(p.draft).slice(0, 2500).replace(/```/g, \"'''\") + '```');\nif (a.execution_url) lines.push(a.execution_url);\nreturn [{ json: {\n  ...a,\n  spec_id, repo, branch, delete_branch,\n  type: p.type || '',\n  attempts: Number(p.attempts || 0),\n  tokens_in: Number(p.tokens_in || 0),\n  tokens_out: Number(p.tokens_out || 0),\n  cost_usd: Number(p.cost_usd || 0),\n  duration_ms: received_ts ? now - received_ts : 0,\n  month: new Date(now).toISOString().slice(0, 7),\n  ts: now,\n  slack_text: lines.join('\\n'),\n} }];\n"
+      },
+      "name": "Consolidar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        160
+      ],
+      "executeOnce": true,
+      "id": "b7c19fff-9228-43b0-b1c2-83524ae89f08"
+    },
+    {
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.delete_branch ? 0 : 1 }}"
+      },
+      "name": "¿Borrar rama?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -240,
+        160
+      ],
+      "id": "ac9e18e7-1c61-4208-90c4-ab63553b14f8"
+    },
+    {
+      "parameters": {
+        "method": "DELETE",
+        "url": "=https://api.github.com/repos/{{ $json.repo }}/git/refs/heads/{{ $json.branch }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "githubApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "Borrar rama (GitHub)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        0
+      ],
+      "alwaysOutputData": true,
+      "id": "0198a6d6-d55b-4ec6-b894-a9b707e36328",
+      "credentials": {
+        "githubApi": {
+          "id": "JULwd7Q2ZAgsXI5i",
+          "name": "GitHub account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "spec_requests"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "spec_id",
+              "keyValue": "={{ $('Consolidar').first().json.spec_id }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "failed"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Marcar failed",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        160
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "f2b83047-ee43-4a95-91f9-fb8e57d6b46a"
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "#specs"
+        },
+        "text": "={{ $('Consolidar').first().json.slack_text }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      },
+      "name": "Avisar al autor (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        480,
+        160
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "id": "2a12a744-9312-449c-90fb-af21ecdad21c",
+      "webhookId": "67dd01d7-8840-4fa9-9f9d-69b15b1a429c",
+      "disabled": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "spec_metrics"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "spec_id": "={{ $('Consolidar').first().json.spec_id }}",
+            "execution_id": "={{ $('Consolidar').first().json.execution_id }}",
+            "type": "={{ $('Consolidar').first().json.type }}",
+            "result": "={{ $('Consolidar').first().json.kind }}",
+            "duration_ms": "={{ $('Consolidar').first().json.duration_ms }}",
+            "attempts": "={{ $('Consolidar').first().json.attempts }}",
+            "tokens_in": "={{ $('Consolidar').first().json.tokens_in }}",
+            "tokens_out": "={{ $('Consolidar').first().json.tokens_out }}",
+            "cost_usd": "={{ $('Consolidar').first().json.cost_usd }}",
+            "month": "={{ $('Consolidar').first().json.month }}",
+            "ts": "={{ $('Consolidar').first().json.ts }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "spec_id",
+              "displayName": "spec_id",
+              "type": "string",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "execution_id",
+              "displayName": "execution_id",
+              "type": "string",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "type": "string",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "type": "string",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "duration_ms",
+              "displayName": "duration_ms",
+              "type": "number",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "attempts",
+              "displayName": "attempts",
+              "type": "number",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tokens_in",
+              "displayName": "tokens_in",
+              "type": "number",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "tokens_out",
+              "displayName": "tokens_out",
+              "type": "number",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "cost_usd",
+              "displayName": "cost_usd",
+              "type": "number",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "month",
+              "displayName": "month",
+              "type": "string",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ts",
+              "displayName": "ts",
+              "type": "number",
+              "display": true,
+              "removed": false,
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Registrar métricas",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        160
+      ],
+      "executeOnce": true,
+      "id": "c12017e1-c43c-41b8-81e3-b647ff28406d"
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Analizar error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analizar error": {
+      "main": [
+        [
+          {
+            "node": "Buscar solicitud por ejecución",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Buscar solicitud por ejecución": {
+      "main": [
+        [
+          {
+            "node": "Consolidar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consolidar": {
+      "main": [
+        [
+          {
+            "node": "¿Borrar rama?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Borrar rama?": {
+      "main": [
+        [
+          {
+            "node": "Borrar rama (GitHub)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Marcar failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Borrar rama (GitHub)": {
+      "main": [
+        [
+          {
+            "node": "Marcar failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Marcar failed": {
+      "main": [
+        [
+          {
+            "node": "Avisar al autor (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Avisar al autor (Slack)": {
+      "main": [
+        [
+          {
+            "node": "Registrar métricas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "staticData": null,
+  "pinData": {},
+  "meta": null,
+  "tags": [],
+  "active": false,
+  "id": "MxigzoCNEe2qNTX0"
+}

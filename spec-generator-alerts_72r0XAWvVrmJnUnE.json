@@ -1,0 +1,180 @@
+{
+  "name": "spec-generator-alerts",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours"
+            }
+          ]
+        }
+      },
+      "name": "Cada hora",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "id": "f01cca71-7715-47f1-80e7-bcc96d29dcb8"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "spec_metrics"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "ts",
+              "condition": "gte",
+              "keyValue": "={{ Date.now() - 86400000 }}"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "name": "Métricas 24 h",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        0
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "e469b64c-b130-414e-9c06-d1c7673eefe1"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "spec_metrics"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "month",
+              "keyValue": "={{ new Date().toISOString().slice(0, 7) }}"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "name": "Métricas del mes",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        0
+      ],
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "id": "11d46a24-f1aa-47f0-955b-b0d07aab177a"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Alertas · lee spec_metrics (últimas 24 h y mes en curso) y evalúa umbrales. Sin alertas → sin salida.\nfunction env(k, d) { try { const v = $env[k]; if (v !== undefined && v !== null && String(v) !== '') return String(v); } catch (e) {} return d; }\nconst BUDGET = Number(env('SPEC_MONTHLY_BUDGET_USD', '50')) || 0;\nconst now = Date.now();\nconst month = new Date(now).toISOString().slice(0, 7);\nconst day = $('Métricas 24 h').all().map(i => i.json).filter(r => r && r.result && Number(r.ts) >= now - 864e5);\nconst monthRows = $('Métricas del mes').all().map(i => i.json).filter(r => r && r.month === month);\nconst GEN = ['ok', 'invalid_spec', 'publish_error', 'timeout', 'error'];\nconst gen = day.filter(r => GEN.includes(r.result));\nconst alerts = [];\n\nconst invalid = gen.filter(r => r.result === 'invalid_spec').length;\nif (gen.length && invalid / gen.length > 0.2)\n  alerts.push(`• invalid_spec en ${(100 * invalid / gen.length).toFixed(0)}% de ${gen.length} ejecuciones (24 h) → revisar prompt o esquema`);\n\nconst lastHour = day.filter(r => Number(r.ts) >= now - 36e5 && ['publish_error', 'timeout'].includes(r.result)).length;\nif (lastHour >= 3) alerts.push(`• ${lastHour} publish_error/timeout en la última hora → revisar credenciales de GitHub o estado del proveedor LLM`);\n\nconst durs = day.filter(r => r.result === 'ok').map(r => Number(r.duration_ms) || 0).sort((a, b) => a - b);\nif (durs.length) {\n  const p95 = durs[Math.min(durs.length - 1, Math.ceil(0.95 * durs.length) - 1)];\n  if (p95 > 180000) alerts.push(`• p95 de duración ${(p95 / 1000).toFixed(0)} s (> 180 s, 24 h) → revisar tamaño de contexto o modelo`);\n}\n\nconst spend = monthRows.reduce((s, r) => s + (Number(r.cost_usd) || 0), 0);\nif (BUDGET > 0 && spend >= 0.8 * BUDGET)\n  alerts.push(`• Gasto del mes USD ${spend.toFixed(2)} = ${(100 * spend / BUDGET).toFixed(0)}% del presupuesto (USD ${BUDGET})` + (spend >= BUDGET ? ' · el flujo está rechazando con 503' : ' → avisar al responsable'));\n\nif (!alerts.length) return [];\nreturn [{ json: { text: `:rotating_light: *Alertas del generador de specs*\\n${alerts.join('\\n')}` } }];\n"
+      },
+      "name": "Calcular alertas",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "executeOnce": true,
+      "id": "79357a88-996e-44c4-8fed-2cdf6c87ab59"
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "#specs-ops"
+        },
+        "text": "={{ $json.text }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      },
+      "name": "Avisar en #specs-ops",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        960,
+        0
+      ],
+      "id": "16e8a93f-7164-4e84-b001-abf37a9a04c6",
+      "webhookId": "8e8c24c6-5dd4-4830-8e28-b40f23e8308c",
+      "disabled": true
+    }
+  ],
+  "connections": {
+    "Cada hora": {
+      "main": [
+        [
+          {
+            "node": "Métricas 24 h",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Métricas 24 h": {
+      "main": [
+        [
+          {
+            "node": "Métricas del mes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Métricas del mes": {
+      "main": [
+        [
+          {
+            "node": "Calcular alertas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calcular alertas": {
+      "main": [
+        [
+          {
+            "node": "Avisar en #specs-ops",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "staticData": null,
+  "pinData": {},
+  "meta": null,
+  "tags": [],
+  "active": false,
+  "id": "72r0XAWvVrmJnUnE"
+}

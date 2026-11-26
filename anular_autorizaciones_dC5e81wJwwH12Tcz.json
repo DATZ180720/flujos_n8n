@@ -1,0 +1,183 @@
+{
+  "name": "anular_autorizaciones",
+  "nodes": [
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT te.id, te.id_rdccn_encbzdo, te.cnsctvo_atrzcn, re.cnsctvo_rdccn, te.fcha_atrzcn, te.fcha_crcn, extract(days from (current_timestamp - te.fcha_atrzcn))::int AS dias\nFROM ssi.tbautorizaciones_encabezado te\nINNER JOIN ssi.tbradicaciones_encabezado re ON re.id = te.id_rdccn_encbzdo\nINNER JOIN ssi.tblineas_productos_une lpu ON lpu.id = re.id_lna_prdcto_une\nWHERE extract(days from (current_timestamp - te.fcha_atrzcn)) > 45\n  AND te.fcha_vrfca_prstdr IS NULL\n  AND te.id_estdo_rgstro_ge NOT IN (7,31)\n  AND te.id_cmprbnte_cja_mnr IS NULL\n  AND te.id_cmprbnte_rgstro IS NULL\n  AND te.fcha_crcn >= '2026-01-01 00:00:00'::timestamp\n  -- Excluir prestadores SSI\n  AND te.id_prstdr_une NOT IN (76, 867, 340)\n  -- Excluir reembolsos: línea de producto marcada como reembolso\n  AND lpu.aplca_rmblso = false\n  -- Excluir incapacidades: línea L15 - AUXILIO POR INCAPACIDAD NUMERAL 1.8\n  AND lpu.id_lna_prdcto <> 41\n  -- Excluir reembolsos: detalle con datos de factura de reembolso\n  AND NOT EXISTS (\n        SELECT 1 FROM ssi.tbradicaciones_detalle rd\n        WHERE rd.id_rdccn_encbzdo = re.id\n          AND (rd.nmro_fctra_rmblso IS NOT NULL OR NULLIF(TRIM(rd.tpo_rcprcn_rmblso::text), '') IS NOT NULL)\n  )\nORDER BY te.fcha_crcn DESC;",
+        "options": {}
+      },
+      "name": "Consultar autorizaciones a anular",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        864,
+        288
+      ],
+      "id": "7919025d-56e4-4735-bb40-09cd76202c2c",
+      "credentials": {
+        "postgres": {
+          "id": "aWULTCwPXpaMrugk",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH aut AS (\n  SELECT te.id, te.id_rdccn_encbzdo\n  FROM ssi.tbautorizaciones_encabezado te\n  WHERE te.id = ANY('{{ '{' + $('Consultar autorizaciones a anular').all().map(i => i.json.id).join(',') + '}' }}'::bigint[])\n    AND te.id_estdo_rgstro_ge NOT IN (7,31)\n),\nu_aut AS (\n  UPDATE ssi.tbautorizaciones_encabezado t SET id_estdo_rgstro_ge = 7, fcha_mdfccn = current_timestamp\n  FROM aut WHERE t.id = aut.id RETURNING t.id\n),\nu_rad AS (\n  UPDATE ssi.tbradicaciones_encabezado r SET id_estdo_rgstro_ge = 7, fcha_mdfccn = current_timestamp\n  FROM aut WHERE r.id = aut.id_rdccn_encbzdo RETURNING r.id\n),\nlog_aut AS (\n  INSERT INTO ssi.tbanulaciones_procesos (jstfccn,id_lgn_crcn_ge,id_lgn_mdfccn_ge,fcha_crcn,fcha_mdfccn,nmbre_eqpo,id_mtvo_prcso_une,id_atrzcn_encbzdo,fcha_ocrrnca)\n  SELECT 'ANULACIÓN AUTOMÁTICA DEL SISTEMA POR VENCIMIENTO DE VIGENCIA',1,1,current_timestamp,current_timestamp,'',10,aut.id,current_timestamp FROM aut RETURNING 1\n),\nlog_rad AS (\n  INSERT INTO ssi.tbanulaciones_procesos (jstfccn,id_lgn_crcn_ge,id_lgn_mdfccn_ge,fcha_crcn,fcha_mdfccn,nmbre_eqpo,id_mtvo_prcso_une,id_rdccn_encbzdo,fcha_ocrrnca)\n  SELECT 'ANULACIÓN AUTOMÁTICA DEL SISTEMA POR VENCIMIENTO DE VIGENCIA',1,1,current_timestamp,current_timestamp,'',10,aut.id_rdccn_encbzdo,current_timestamp FROM aut RETURNING 1\n)\nSELECT (SELECT count(*) FROM u_aut) AS autorizaciones_anuladas,\n       (SELECT count(*) FROM u_rad) AS radicaciones_anuladas;",
+        "options": {}
+      },
+      "name": "Anular autorizaciones vencidas",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1120,
+        288
+      ],
+      "executeOnce": true,
+      "id": "54ebd109-98ca-42d5-b9f0-8edf450dbe7f",
+      "credentials": {
+        "postgres": {
+          "id": "aWULTCwPXpaMrugk",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const filas = $('Consultar autorizaciones a anular').all().map(i => i.json);\nconst fmt = v => v ? new Date(v).toLocaleString('es-CO', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';\nconst ahora = $now.setZone('America/Bogota').toFormat('yyyy-MM-dd HH:mm:ss');\n\nconst td = 'padding:8px 10px;border-bottom:1px solid #e5e5e5;font-size:13px;color:#333;';\nconst th = 'padding:8px 10px;background:#f2f4f7;border-bottom:2px solid #d0d5dd;font-size:12px;color:#344054;text-align:left;';\nconst lbl = 'padding:10px 12px;border-bottom:1px solid #eee;font-weight:bold;color:#333;width:40%;';\nconst val = 'padding:10px 12px;border-bottom:1px solid #eee;color:#333;';\n\nconst detalle = filas.map(f => `<tr>\n  <td style=\"${td}\">${f.cnsctvo_atrzcn ?? ''}</td>\n  <td style=\"${td}\">${f.cnsctvo_rdccn ?? ''}</td>\n  <td style=\"${td}\">${fmt(f.fcha_atrzcn)}</td>\n  <td style=\"${td}\">${fmt(f.fcha_crcn)}</td>\n  <td style=\"${td};text-align:center;\">${f.dias}</td>\n</tr>`).join('');\n\nconst html = `<div style=\"background:#f4f4f4;padding:20px 0;font-family:Segoe UI,Arial,sans-serif;\">\n<table role=\"presentation\" width=\"640\" align=\"center\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#ffffff;border:1px solid #e0e0e0;border-radius:6px;overflow:hidden;\">\n  <tr><td style=\"background:#1f6f43;padding:18px 24px;color:#ffffff;font-size:20px;font-weight:bold;\">&#9989; Anulación automática de autorizaciones</td></tr>\n  <tr><td style=\"padding:24px;\">\n    <p style=\"margin:0 0 16px;font-size:14px;color:#333;\">Se ejecutó el proceso automático de anulación de autorizaciones por vencimiento de vigencia.</p>\n    <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"font-size:14px;margin-bottom:20px;\">\n      <tr><td style=\"${lbl}\">Autorizaciones anuladas</td><td style=\"${val};color:#1f6f43;font-weight:bold;\">${filas.length}</td></tr>\n      <tr><td style=\"${lbl}\">Criterio</td><td style=\"${val}\">Más de 45 días desde la fecha de autorización (se omiten prestadores SSI, reembolsos e incapacidades)</td></tr>\n      <tr><td style=\"${lbl}\">Fecha y hora</td><td style=\"${val}\">${ahora}</td></tr>\n    </table>\n    <p style=\"margin:0 0 8px;font-size:14px;font-weight:bold;color:#333;\">Detalle de autorizaciones anuladas</p>\n    <table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border:1px solid #e5e5e5;\">\n      <tr>\n        <th style=\"${th}\">Consecutivo autorización</th>\n        <th style=\"${th}\">Consecutivo radicación</th>\n        <th style=\"${th}\">Fecha autorización</th>\n        <th style=\"${th}\">Fecha creación</th>\n        <th style=\"${th};text-align:center;\">Días</th>\n      </tr>\n      ${detalle}\n    </table>\n    <p style=\"margin:20px 0 0;font-size:14px;color:#333;\">Las radicaciones asociadas también fueron anuladas y el registro quedó en el log de anulaciones de procesos.</p>\n    <p style=\"margin:20px 0 0;font-size:14px;color:#333;\">Saludos,</p>\n    <p style=\"margin:12px 0 0;font-size:14px;font-weight:bold;color:#333;\">Sistema de Monitoreo n8n</p>\n    <p style=\"margin:2px 0 0;font-size:12px;color:#777;\">Grupo SSI</p>\n  </td></tr>\n  <tr><td style=\"background:#f7f7f7;padding:12px 24px;text-align:center;font-size:11px;color:#888;\">Este es un mensaje generado automáticamente. Por favor no responder a este correo.</td></tr>\n</table>\n</div>`;\nreturn [{ json: { total: filas.length, html } }];"
+      },
+      "name": "Armar correo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        288
+      ],
+      "id": "744f1bd8-fbc4-4547-86a3-de396c23baba"
+    },
+    {
+      "parameters": {
+        "toRecipients": "programador5@grupossi.com",
+        "subject": "=Anulación automática de autorizaciones - {{ $now.setZone('America/Bogota').toFormat('yyyy-MM-dd') }} ({{ $json.total }})",
+        "bodyContent": "={{ $json.html }}",
+        "additionalFields": {
+          "bodyContentType": "html"
+        }
+      },
+      "name": "Enviar correo",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        288
+      ],
+      "id": "267ac34e-4598-4ca4-88fe-bd1e895a7478",
+      "webhookId": "2b4fced0-e27e-47e5-8b70-354e09c7bf94",
+      "credentials": {
+        "microsoftOutlookOAuth2Api": {
+          "id": "7swFJNqRQ5V0dEHr",
+          "name": "Microsoft Outlook account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## 📋 Anulación automática de autorizaciones vencidas\n\n**Qué hace:** todos los días a las 10:00 a.m. anula las autorizaciones (y sus radicaciones) que superaron **45 días** de vigencia sin ser verificadas por el prestador, registra la anulación en el log y envía un correo con la relación de lo anulado a **programador5@grupossi.com**.\n\n**Criterios (equivalentes a `ssi.f_anular_autorizaciones`):**\n- Más de 45 días desde `fcha_atrzcn`, sin `fcha_vrfca_prstdr`\n- Estado distinto de 7 (anulado) y 31; sin comprobante de caja menor ni de registro\n- Creadas desde 2026-01-01\n- Se omiten prestadores SSI (76, 867, 340), reembolsos (`aplca_rmblso` o datos de factura de reembolso en el detalle) e incapacidades (línea 41)\n\n### ⚙️ Flujo técnico\n1. **Diario 10:00 a.m.** – Schedule Trigger.\n2. **Consultar autorizaciones a anular** – SELECT con los criterios; trae id, consecutivos de autorización/radicación, fechas y días. Si no hay registros, el flujo termina aquí (no anula ni envía correo).\n3. **Anular autorizaciones vencidas** – (Execute Once) un solo SQL con CTE sobre los ids consultados: `UPDATE` estado 7 + `fcha_mdfccn` en `tbautorizaciones_encabezado` y `tbradicaciones_encabezado`; `INSERT` de ambos en `tbanulaciones_procesos` (motivo 10).\n4. **Armar correo** – Code: genera el HTML estandarizado con resumen y detalle por consecutivo.\n5. **Enviar correo** – Microsoft Outlook (Office 365).\n\n⚠️ **Modo prueba:** la consulta tiene `LIMIT 1` (anula una por ejecución). Quitarlo para producción.",
+        "height": 480,
+        "width": 1160,
+        "color": 7
+      },
+      "name": "Documentación",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        560,
+        -256
+      ],
+      "id": "66a2e336-1189-44aa-afbd-c7edd21465db"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 10
+            }
+          ]
+        }
+      },
+      "name": "Diario 10:00 a.m.",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        624,
+        288
+      ],
+      "id": "e2e81f73-2aae-449a-acec-1ab28b32efe5"
+    }
+  ],
+  "connections": {
+    "Consultar autorizaciones a anular": {
+      "main": [
+        [
+          {
+            "node": "Anular autorizaciones vencidas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anular autorizaciones vencidas": {
+      "main": [
+        [
+          {
+            "node": "Armar correo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Armar correo": {
+      "main": [
+        [
+          {
+            "node": "Enviar correo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Diario 10:00 a.m.": {
+      "main": [
+        [
+          {
+            "node": "Consultar autorizaciones a anular",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "staticData": {
+    "node:Diario 2:00 a.m.": {
+      "recurrenceRules": []
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": [],
+  "active": false,
+  "id": "dC5e81wJwwH12Tcz"
+}
